@@ -537,7 +537,7 @@ class VulnerabilityDetails(VulnerableCodeDetailView):
             scoring_elements__isnull=False, scoring_system__in=SCORING_SYSTEMS.keys()
         )
 
-        severity_vectors = []
+        grouped_vectors = {}
 
         for severity in valid_severities:
             try:
@@ -546,8 +546,40 @@ class VulnerabilityDetails(VulnerableCodeDetailView):
                     logging.error(f"Unknown scoring system: {severity.scoring_system}")
                     continue
                 vector_values = vector_values_system.get(severity.scoring_elements)
-                if vector_values:
-                    severity_vectors.append({"vector": vector_values, "origin": severity.url})
+                if not vector_values:
+                    continue
+                if severity.value in (None, "") and not severity.url:
+                    continue
+
+                if isinstance(vector_values, dict):
+                    vector_version = vector_values.get("version")
+                    vector_string = vector_values.get("vectorString", severity.scoring_elements)
+                else:
+                    vector_version = getattr(vector_values, "version", None)
+                    vector_string = getattr(
+                        vector_values, "vectorString", severity.scoring_elements
+                    )
+
+                key = (
+                    severity.scoring_system,
+                    vector_version,
+                    vector_string,
+                )
+                entry = grouped_vectors.get(key)
+                if entry is None:
+                    entry = {
+                        "vector": vector_values,
+                        "scoring_system": severity.scoring_system,
+                        "score": severity.value if severity.value not in (None, "") else None,
+                        "origins": [],
+                    }
+                    grouped_vectors[key] = entry
+                elif entry["score"] is None and severity.value not in (None, ""):
+                    entry["score"] = severity.value
+
+                origins = entry["origins"]
+                if isinstance(origins, list) and severity.url and severity.url not in origins:
+                    origins.append(severity.url)
             except (
                 CVSS2MalformedError,
                 CVSS3MalformedError,
@@ -555,6 +587,8 @@ class VulnerabilityDetails(VulnerableCodeDetailView):
                 NotImplementedError,
             ):
                 logging.error(f"CVSSMalformedError for {severity.scoring_elements}")
+
+        severity_vectors = list(grouped_vectors.values())
 
         epss_severity = vulnerability.severities.filter(scoring_system="epss").first()
         epss_data = None

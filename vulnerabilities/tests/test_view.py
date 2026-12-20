@@ -12,7 +12,10 @@ import time
 
 import pytest
 from django.core.cache import cache
+from django.template import Context
+from django.template import Template
 from django.test import Client
+from django.test import RequestFactory
 from django.test import TestCase
 from django.urls import reverse
 from packageurl import PackageURL
@@ -29,6 +32,7 @@ from vulnerabilities.templatetags.url_filters import url_quote_filter
 from vulnerabilities.utils import get_purl_version_class
 from vulnerabilities.views import PackageDetails
 from vulnerabilities.views import PackageSearch
+from vulnerabilities.views import VulnerabilityDetails
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TEST_DIR = os.path.join(BASE_DIR, "test_data/package_sort")
@@ -379,3 +383,203 @@ class ThrottleTestCase(TestCase):
             HTTP_USER_AGENT="test-agent",
         )
         assert response.status_code == 429
+
+
+class VulnerabilityDetailsSeverityDeduplicationTestCase(TestCase):
+    def setUp(self):
+        self.factory = RequestFactory()
+        cache.clear()
+        self.vulnerability = Vulnerability.objects.create(
+            vulnerability_id="VCID-DEDUPE-1",
+            summary="Test deduplicating severity vectors",
+        )
+        self.vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+        self.noise_vector = "CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N"
+        # VulnerabilitySeverity.Meta.ordering is ["url", "scoring_system", "value"],
+        # so url_1 (github.com) orders before url_2 (nvd.nist.gov).
+        self.url_1 = "https://github.com/advisories/GHSA-1111-2222-3333"
+        self.url_2 = "https://nvd.nist.gov/vuln/detail/CVE-2024-0001"
+
+        self.severities = [
+            VulnerabilitySeverity.objects.create(
+                scoring_system="cvssv3.1",
+                value="9.8",
+                url=self.url_1,
+                scoring_elements=self.vector,
+            ),
+            VulnerabilitySeverity.objects.create(
+                scoring_system="cvssv3.1",
+                value="9.8",
+                url=self.url_1,
+                scoring_elements=self.vector,
+            ),
+            VulnerabilitySeverity.objects.create(
+                scoring_system="cvssv3.1",
+                value="7.5",
+                url=self.url_2,
+                scoring_elements=self.vector,
+            ),
+            # VulnerabilitySeverity.value is NOT NULL in the DB schema, so use empty string
+            VulnerabilitySeverity.objects.create(
+                scoring_system="cvssv3.1",
+                value="",
+                url="",
+                scoring_elements=self.noise_vector,
+            ),
+        ]
+        self.vulnerability.severities.add(*self.severities)
+
+    def test_severity_vectors_are_deduplicated(self):
+        request = self.factory.get(f"/vulnerabilities/{self.vulnerability.vulnerability_id}")
+        response = VulnerabilityDetails.as_view()(
+            request,
+            vulnerability_id=self.vulnerability.vulnerability_id,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        severity_vectors = response.context_data["severity_vectors"]
+        self.assertEqual(len(severity_vectors), 1)
+        self.assertEqual(severity_vectors[0]["score"], "9.8")
+        self.assertEqual(severity_vectors[0]["origins"], [self.url_1, self.url_2])
+        self.assertEqual(severity_vectors[0]["scoring_system"], "cvssv3.1")
+        self.assertEqual(severity_vectors[0]["vector"]["vectorString"], self.vector)
+
+        # VulnerabilityDetails is no longer wired in urls.py, and its base
+        # template includes vulnerability_search_box.html which references the
+        # removed 'vulnerability_search' URL name, so render the severities tab directly.
+        rendered = self._render_severities_tab(response.context_data)
+        self.assertIn("Score: 9.8", rendered)
+        self.assertEqual(rendered.count(f'href="{self.url_1}"'), 1)
+        self.assertEqual(rendered.count(f'href="{self.url_2}"'), 1)
+
+    def _render_severities_tab(self, context_data):
+        template_path = os.path.join(
+            BASE_DIR, "..", "templates", "vulnerability_details.html"
+        )
+        with open(template_path, encoding="utf-8") as f:
+            template_source = f.read()
+        self.assertIn("Severity details ({{ severity_vectors|length }})", template_source)
+        start = template_source.index(
+            '<div class="tab-div content" data-content="severities-vectors">'
+        )
+        end = template_source.index('<div class="tab-div content" data-content="epss">')
+        return Template("{% load show_cvss %}" + template_source[start:end]).render(
+            Context(context_data)
+        )
+
+    def test_missing_score_and_missing_url_rows(self):
+        vuln = Vulnerability.objects.create(
+            vulnerability_id="VCID-DEDUPE-2",
+            summary="Test partial severity rows",
+        )
+        vector_missing_score_first = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+        vector_only_url = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N"
+        vector_only_score = "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N"
+        vector_noise = "CVSS:3.1/AV:P/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N"
+        url_only = "https://example.org/advisory/only-url"
+
+        vuln.severities.add(
+            VulnerabilitySeverity.objects.create(
+                scoring_system="cvssv3.1",
+                value="",
+                url=self.url_1,
+                scoring_elements=vector_missing_score_first,
+            ),
+            VulnerabilitySeverity.objects.create(
+                scoring_system="cvssv3.1",
+                value="8.1",
+                url=self.url_2,
+                scoring_elements=vector_missing_score_first,
+            ),
+            VulnerabilitySeverity.objects.create(
+                scoring_system="cvssv3.1",
+                value="",
+                url=url_only,
+                scoring_elements=vector_only_url,
+            ),
+            VulnerabilitySeverity.objects.create(
+                scoring_system="cvssv3.1",
+                value="6.5",
+                url="",
+                scoring_elements=vector_only_score,
+            ),
+            VulnerabilitySeverity.objects.create(
+                scoring_system="cvssv3.1",
+                value="",
+                url="",
+                scoring_elements=vector_noise,
+            ),
+        )
+
+        request = self.factory.get(f"/vulnerabilities/{vuln.vulnerability_id}")
+        response = VulnerabilityDetails.as_view()(
+            request,
+            vulnerability_id=vuln.vulnerability_id,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        by_vector = {
+            item["vector"]["vectorString"]: item
+            for item in response.context_data["severity_vectors"]
+        }
+        self.assertEqual(len(by_vector), 3)
+        self.assertNotIn(vector_noise, by_vector)
+
+        self.assertEqual(by_vector[vector_missing_score_first]["score"], "8.1")
+        self.assertEqual(
+            by_vector[vector_missing_score_first]["origins"],
+            [self.url_1, self.url_2],
+        )
+        self.assertIsNone(by_vector[vector_only_url]["score"])
+        self.assertEqual(by_vector[vector_only_url]["origins"], [url_only])
+        self.assertEqual(by_vector[vector_only_score]["score"], "6.5")
+        self.assertEqual(by_vector[vector_only_score]["origins"], [])
+
+        rendered = self._render_severities_tab(response.context_data)
+        self.assertIn(f"Vector: {vector_missing_score_first} (Score: 8.1) Found at", rendered)
+        self.assertIn(f"Vector: {vector_only_url} Found at", rendered)
+        self.assertIn(f"Vector: {vector_only_score} (Score: 6.5)", rendered)
+        self.assertNotIn(f"Vector: {vector_only_score} (Score: 6.5) Found at", rendered)
+
+    def test_cvss2_cvss4_and_ssvc_vectors_render_score_and_origins(self):
+        vuln = Vulnerability.objects.create(
+            vulnerability_id="VCID-DEDUPE-3",
+            summary="Test CVSS2, CVSS4, and SSVC rendering",
+        )
+        cvss2_vector = "AV:N/AC:L/Au:N/C:P/I:P/A:P"
+        cvss4_vector = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:N"
+        ssvc_vector = "SSVCv2/E:A/A:Y/T:T/P:A/2024-01-01T00:00:00Z/"
+
+        vuln.severities.add(
+            VulnerabilitySeverity.objects.create(
+                scoring_system="cvssv2",
+                value="7.5",
+                url=self.url_1,
+                scoring_elements=cvss2_vector,
+            ),
+            VulnerabilitySeverity.objects.create(
+                scoring_system="cvssv4",
+                value="9.9",
+                url=self.url_1,
+                scoring_elements=cvss4_vector,
+            ),
+            VulnerabilitySeverity.objects.create(
+                scoring_system="ssvc",
+                value="Track",
+                url=self.url_2,
+                scoring_elements=ssvc_vector,
+            ),
+        )
+
+        request = self.factory.get(f"/vulnerabilities/{vuln.vulnerability_id}")
+        response = VulnerabilityDetails.as_view()(
+            request,
+            vulnerability_id=vuln.vulnerability_id,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.context_data["severity_vectors"]), 3)
+        rendered = self._render_severities_tab(response.context_data)
+        self.assertIn(f"Vector: {cvss2_vector} (Score: 7.5) Found at", rendered)
+        self.assertIn(f"Vector: {cvss4_vector} (Score: 9.9) Found at", rendered)
+        self.assertIn(f"Vector: {ssvc_vector} (Score: Track) Found at", rendered)
